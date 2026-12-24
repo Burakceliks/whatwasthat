@@ -1,12 +1,14 @@
 //! Tray icon, shortcut and the list window.
 
 use crate::event::{Culprit, Event, Kind};
-use crate::text::{Key, Lang, summary, t, what, when, who};
+use crate::text::{self, Key, Lang, clock, summary, t, what, when, who};
+use crate::trust::{Place, Signature, Trust, fingerprint};
 use crate::watch::{self, Shared};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
@@ -29,9 +31,12 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 const MSG_TRAY: u32 = WM_APP + 1;
 const MSG_OPEN: u32 = WM_APP + 2;
+const MSG_ALERT: u32 = WM_APP + 3;
 const HOTKEY: i32 = 1;
 /// The icon was chosen with the keyboard.
 const NIN_KEYSELECT: u32 = WM_USER + 1;
+/// The notification was clicked.
+const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 const REFRESH: usize = 1;
 const CF_UNICODETEXT: u32 = 13;
 
@@ -49,17 +54,21 @@ const NO_SHORTCUT: u32 = 99;
 // ---- Layout, in units of 1/96 inch ---------------------------------------------------------
 
 const WIDTH: i32 = 440;
-const HEAD: i32 = 54;
-const ROW: i32 = 74;
+const HEAD: i32 = 64;
+const ROW: i32 = 92;
 const FOOT: i32 = 54;
-const EMPTY: i32 = 116;
-const MAX_ROWS: usize = 6;
+const EMPTY: i32 = 150;
+const MAX_ROWS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
     Row(usize),
     Copy,
     Open,
+    Search,
+    /// Between the list and the history.
+    Switch,
+    TurnOn,
 }
 
 fn height(rows: usize) -> i32 {
@@ -67,24 +76,29 @@ fn height(rows: usize) -> i32 {
 }
 
 fn button(rows: usize, which: Hit) -> RECT {
-    let top = height(rows) - FOOT + 11;
-    let (left, right) = if which == Hit::Copy { (16, 122) } else { (130, 326) };
+    let (left, top, right) = match which {
+        Hit::Switch => (WIDTH - 108, 16, WIDTH - 16),
+        Hit::TurnOn => (16, HEAD + 100, 176),
+        Hit::Copy => (16, height(rows) - FOOT + 11, 108),
+        Hit::Open => (116, height(rows) - FOOT + 11, 272),
+        _ => (280, height(rows) - FOOT + 11, WIDTH - 16),
+    };
     RECT { left, top, right, bottom: top + 32 }
 }
 
 /// What is at this point? Rows are counted from the top of the whole list.
 fn hit(rows: usize, scroll: usize, x: i32, y: i32) -> Option<Hit> {
-    let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-    if rows == 0 {
-        return None;
-    }
-    if let Some(h) = [Hit::Copy, Hit::Open].into_iter().find(|h| inside(button(rows, *h))) {
+    let inside = |h: &Hit| {
+        let r = button(rows, *h);
+        x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    };
+    let buttons: &[Hit] = if rows == 0 { &[Hit::Switch, Hit::TurnOn] } else { &[Hit::Switch, Hit::Copy, Hit::Open, Hit::Search] };
+    if let Some(h) = buttons.iter().copied().find(inside) {
         return Some(h);
     }
     let shown = rows.min(MAX_ROWS) as i32;
-    (y >= HEAD && y < HEAD + ROW * shown)
-        .then(|| Hit::Row(((y - HEAD) / ROW) as usize + scroll))
-        .filter(|h| matches!(h, Hit::Row(i) if *i < rows))
+    let row = (y >= HEAD && y < HEAD + ROW * shown).then(|| ((y - HEAD) / ROW) as usize + scroll);
+    row.filter(|i| *i < rows).map(Hit::Row)
 }
 
 // ---- State -------------------------------------------------------------------------------
@@ -98,7 +112,8 @@ struct Colors {
     dim: u32,
     button: u32,
     hover: u32,
-    kinds: [u32; 3],
+    warn: u32,
+    kinds: [u32; 7],
 }
 const DARK: Colors = Colors {
     back: 0x202024,
@@ -109,7 +124,8 @@ const DARK: Colors = Colors {
     dim: 0x9494A0,
     button: 0x3A3A43,
     hover: 0x4A4A55,
-    kinds: [0xF0AC48, 0x5CABFF, 0xB794FF],
+    warn: 0xFFB454,
+    kinds: [0xF0AC48, 0x5CABFF, 0xB794FF, 0xFF7B72, 0xFF7B72, 0xF2D35C, 0x4FD1B5],
 };
 const LIGHT: Colors = Colors {
     back: 0xFFFFFF,
@@ -120,7 +136,8 @@ const LIGHT: Colors = Colors {
     dim: 0x686874,
     button: 0xE9E9EF,
     hover: 0xDADAE3,
-    kinds: [0xB26A00, 0x0B66C2, 0x6B3FD4],
+    warn: 0xA34E00,
+    kinds: [0xB26A00, 0x0B66C2, 0x6B3FD4, 0xC62F26, 0xC62F26, 0x8A6D00, 0x0B7A69],
 };
 
 struct Ui {
@@ -141,6 +158,8 @@ struct Ui {
     icons: HashMap<String, HICON>,
     shortcut: u32,
     demo: bool,
+    /// Showing the history instead of the last minute.
+    past: bool,
 }
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
@@ -156,12 +175,27 @@ impl Ui {
     }
 
     fn load(&mut self) {
+        if self.past {
+            // Read once when it is opened. A list that moves while being read is no help.
+            return;
+        }
         let old = self.items.get(self.chosen).cloned();
         self.items = self.shared.log.lock().unwrap().recent(Instant::now());
         // Keep the same event chosen while others arrive above it.
-        let same = |e: &Event| old.as_ref().is_some_and(|o| o.kind == e.kind && o.culprit == e.culprit && o.chain == e.chain);
+        let same = |e: &Event| old.as_ref().is_some_and(|o| o.same_thing(e));
         self.chosen = self.items.iter().position(same).unwrap_or(0);
         self.scroll = self.scroll.min(self.items.len().saturating_sub(MAX_ROWS));
+    }
+
+    fn show_past(&mut self, past: bool) {
+        self.past = past;
+        self.items = if past { self.shared.history.lock().unwrap().read() } else { Vec::new() };
+        self.load();
+        (self.scroll, self.chosen, self.hover, self.copied) = (0, 0, None, None);
+    }
+
+    fn history_on(&self) -> bool {
+        self.shared.history.lock().unwrap().on
     }
 
     fn choose(&mut self, i: usize) {
@@ -295,12 +329,29 @@ fn draw(u: &mut Ui, dc: HDC) {
         SetDCBrushColor(dc, color(c.back));
         FillRect(dc, &rect(1, 1, px(WIDTH) - 1, px(bottom) - 1), HBRUSH(GetStockObject(DC_BRUSH).0));
     }
-    g.text(t(u.lang, Key::Title), rect(16, 0, 260, HEAD), TITLE, c.text, DT_LEFT);
-    let range = if n > MAX_ROWS { format!("{}–{} / {n}  ·  ", u.scroll + 1, u.scroll + MAX_ROWS) } else { String::new() };
-    g.text(&(range + t(u.lang, Key::Period)), rect(180, 0, WIDTH - 16, HEAD), SMALL, c.dim, DT_RIGHT);
+    let shade = |h| if u.hover == Some(h) { c.hover } else { c.button };
+    let button_text = |h, key| {
+        let r = button(n, h);
+        g.rounded(r, shade(h));
+        g.text(t(u.lang, key), r, BODY, c.text, DT_CENTER);
+    };
+    let (title, period, switch) =
+        if u.past { (Key::History, Key::HistoryPeriod, Key::Back) } else { (Key::Title, Key::Period, Key::History) };
+    g.text(t(u.lang, title), rect(16, 10, WIDTH - 120, 34), TITLE, c.text, DT_LEFT);
+    let range = if n > MAX_ROWS { format!("{}–{} / {n}  ·  ", u.scroll + 1, (u.scroll + MAX_ROWS).min(n)) } else { String::new() };
+    g.text(&(range + t(u.lang, period)), rect(16, 34, WIDTH - 116, 52), SMALL, c.dim, DT_LEFT);
+    button_text(Hit::Switch, switch);
     if n == 0 {
-        g.text(t(u.lang, Key::Empty), rect(16, HEAD, WIDTH - 16, HEAD + 26), NAME, c.text, DT_LEFT);
-        g.text(t(u.lang, Key::EmptyHint), rect(16, HEAD + 32, WIDTH - 16, HEAD + 80), BODY, c.soft, DT_LEFT | DT_WORDBREAK);
+        let (title, hint) = match (u.past, u.history_on()) {
+            (false, _) => (Key::Empty, Key::EmptyHint),
+            (true, true) => (Key::HistoryEmpty, Key::HistoryEmptyHint),
+            (true, false) => (Key::HistoryOff, Key::HistoryOffHint),
+        };
+        g.text(t(u.lang, title), rect(16, HEAD + 6, WIDTH - 16, HEAD + 32), NAME, c.text, DT_LEFT);
+        g.text(t(u.lang, hint), rect(16, HEAD + 36, WIDTH - 16, HEAD + 96), BODY, c.soft, DT_LEFT | DT_WORDBREAK);
+        if title == Key::HistoryOff {
+            button_text(Hit::TurnOn, Key::TurnOn);
+        }
         return;
     }
     for i in u.scroll..n.min(u.scroll + MAX_ROWS) {
@@ -313,6 +364,10 @@ fn draw(u: &mut Ui, dc: HDC) {
             Kind::Console => 0,
             Kind::Sound => 1,
             Kind::Focus => 2,
+            Kind::Microphone => 3,
+            Kind::Camera => 4,
+            Kind::Startup => 5,
+            Kind::Internet => 6,
         }];
         let path = match &e.culprit {
             Culprit::App { path, .. } => path.clone(),
@@ -326,26 +381,37 @@ fn draw(u: &mut Ui, dc: HDC) {
             }
             None => {
                 g.rounded(rect(20, y + 15, 52, y + 47), c.button);
-                let sign = if e.culprit == Culprit::SystemSound { "♪" } else { "?" };
-                g.text(sign, rect(20, y + 15, 52, y + 47), TITLE, c.soft, DT_CENTER);
+                let sign = match &e.culprit {
+                    Culprit::App { name, .. } | Culprit::Task { name, .. } => name.chars().take(1).collect::<String>().to_uppercase(),
+                    Culprit::SystemSound => "♪".into(),
+                    Culprit::Unknown => "?".into(),
+                };
+                g.text(&sign, rect(20, y + 15, 52, y + 47), TITLE, c.soft, DT_CENTER);
             }
         }
-        let ago = when(u.lang, now.saturating_duration_since(e.until));
+        let ago = if u.past { clock(u.lang, e.time, SystemTime::now()) } else { when(u.lang, now.saturating_duration_since(e.until)) };
         let used = g.text(&ago, rect(WIDTH - 120, y + 9, WIDTH - 20, y + 30), SMALL, c.dim, DT_RIGHT);
         g.text(&who(u.lang, &e.culprit), rect(66, y + 9, WIDTH - 32 - used, y + 30), NAME, c.text, DT_LEFT);
         g.fill(rect(66, y + 37, 74, y + 45), kind);
         let times = if e.count > 1 { format!("  ×{}", e.count) } else { String::new() };
         g.text(&format!("{}{times}", what(u.lang, e.kind)), rect(81, y + 31, WIDTH - 20, y + 50), BODY, c.soft, DT_LEFT);
-        g.text(&e.chain.join(" → "), rect(66, y + 50, WIDTH - 20, y + 68), SMALL, c.dim, DT_LEFT);
+        g.text(&e.chain.join(" → "), rect(66, y + 50, WIDTH - 20, y + 67), SMALL, c.dim, DT_LEFT);
+        if let Some(v) = &e.trust {
+            let (line, odd) = text::trust(u.lang, v);
+            let (sign, ink) = if odd { ("⚠ ", c.warn) } else { ("", c.dim) };
+            g.text(&format!("{sign}{line}"), rect(66, y + 67, WIDTH - 20, y + 84), SMALL, ink, DT_LEFT);
+        }
     }
     let shade = |h| if u.hover == Some(h) { c.hover } else { c.button };
     let r = button(n, Hit::Copy);
     let copied = u.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
     g.rounded(r, shade(Hit::Copy));
     g.text(t(u.lang, if copied { Key::Copied } else { Key::Copy }), r, BODY, c.text, DT_CENTER);
-    if let Some(key) = open_label(&u.items[u.chosen]) {
-        let r = button(n, Hit::Open);
-        g.rounded(r, shade(Hit::Open));
+    let chosen = &u.items[u.chosen];
+    let also = [(Hit::Open, open_label(chosen)), (Hit::Search, chosen.culprit.file().map(|_| Key::Search))];
+    for (h, key) in also.into_iter().filter_map(|(h, k)| Some((h, k?))) {
+        let r = button(n, h);
+        g.rounded(r, shade(h));
         g.text(t(u.lang, key), r, BODY, c.text, DT_CENTER);
     }
 }
@@ -406,10 +472,8 @@ fn open(hwnd: HWND) {
         u.dark = u.theme.unwrap_or_else(|| {
             read_number(w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme")) == Some(0)
         });
-        u.items.clear();
-        u.load();
-        (u.scroll, u.chosen, u.hover, u.copied) = (0, 0, None, None);
-        u.items.first().map(|e| summary(u.lang, e, Instant::now())).unwrap_or_else(|| t(u.lang, Key::Empty).into())
+        u.show_past(false);
+        u.items.first().map(|e| summary(u.lang, e, Instant::now(), false)).unwrap_or_else(|| t(u.lang, Key::Empty).into())
     });
     unsafe {
         // The window title is not visible, but screen readers announce it.
@@ -468,7 +532,7 @@ fn put_on_clipboard(owner: Option<HWND>, text: &str) -> bool {
 }
 
 fn copy(hwnd: HWND) {
-    let Some(text) = with(|u| u.items.get(u.chosen).map(|e| summary(u.lang, e, Instant::now()))) else { return };
+    let Some(text) = with(|u| u.items.get(u.chosen).map(|e| summary(u.lang, e, Instant::now(), u.past))) else { return };
     if put_on_clipboard(Some(hwnd), &text) {
         with(|u| u.copied = Some(Instant::now()));
     }
@@ -484,6 +548,34 @@ fn open_place(hwnd: HWND) {
     };
     close(hwnd);
     unsafe { ShellExecuteW(None, None, &HSTRING::from(file), &HSTRING::from(args), None, SW_SHOWNORMAL) };
+}
+
+/// Opens the web page about this exact file. Only its fingerprint leaves the PC.
+fn search(hwnd: HWND) {
+    let Some(path) = with(|u| u.items.get(u.chosen).and_then(|e| e.culprit.file().map(str::to_owned))) else { return };
+    close(hwnd);
+    // Large files take a moment.
+    std::thread::spawn(move || {
+        if let Some(print) = fingerprint(&path) {
+            let page = HSTRING::from(format!("https://www.virustotal.com/gui/file/{print}"));
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                ShellExecuteW(None, None, &page, None, None, SW_SHOWNORMAL);
+            }
+        }
+    });
+}
+
+fn switch(hwnd: HWND) {
+    with(|u| u.show_past(!u.past));
+    place(hwnd, false);
+}
+
+fn keep_history(on: bool) {
+    with(|u| u.shared.history.lock().unwrap().on = on);
+    if !with(|u| u.demo) {
+        write_number(w!("History"), on as u32);
+    }
 }
 
 // ---- Settings ----------------------------------------------------------------------------
@@ -572,6 +664,24 @@ fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, balloon: Option<String>) {
     }
 }
 
+/// A program will now start with Windows. That is worth interrupting for.
+fn alert(hwnd: HWND) {
+    let Some(text) = with(|u| {
+        let all: Vec<Event> = u.shared.alerts.lock().unwrap().drain(..).collect();
+        let lines: Vec<String> = all
+            .iter()
+            .map(|e| {
+                let about = e.trust.as_ref().map(|v| format!(". {}", text::trust(u.lang, v).0)).unwrap_or_default();
+                format!("{}: {}{about}", what(u.lang, e.kind), who(u.lang, &e.culprit))
+            })
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }) else {
+        return;
+    };
+    tray(hwnd, NIM_MODIFY, Some(text));
+}
+
 fn say(hwnd: HWND, key: Key, with_shortcut: bool) {
     let text = with(|u| {
         let s = SHORTCUTS.get(u.shortcut as usize).filter(|_| with_shortcut).map(|s| format!(" {}", s.0)).unwrap_or_default();
@@ -595,6 +705,8 @@ fn menu(hwnd: HWND) {
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, &label(Key::MenuShortcut));
         let _ = AppendMenuW(m, tick(starts_with_windows(RUN_KEY)), 2, &label(Key::MenuStartup));
+        let _ = AppendMenuW(m, tick(with(|u| u.history_on())), 5, &label(Key::MenuHistory));
+        let _ = AppendMenuW(m, MF_STRING, 6, &label(Key::MenuDelete));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(m, MF_STRING, 3, &label(Key::MenuAbout));
         let _ = AppendMenuW(m, MF_STRING, 4, &label(Key::MenuQuit));
@@ -615,6 +727,13 @@ fn menu(hwnd: HWND) {
         }
         4 => {
             let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        5 => keep_history(!with(|u| u.history_on())),
+        6 => {
+            let style = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND;
+            if unsafe { MessageBoxW(Some(hwnd), &label(Key::AskDelete), w!("whatwasthat"), style) } == IDYES {
+                with(|u| u.shared.history.lock().unwrap().delete());
+            }
         }
         100.. => {
             if set_shortcut(hwnd, picked - 100) {
@@ -657,7 +776,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         MSG_TRAY => match lp.0 as u32 & 0xFFFF {
-            NIN_SELECT | NIN_KEYSELECT => {
+            NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => {
                 // The click that lands on the icon has just closed the window by taking the focus.
                 let just_closed = with(|u| u.closed.is_some_and(|t| t.elapsed() < Duration::from_millis(400)));
                 if !just_closed {
@@ -667,6 +786,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_CONTEXTMENU => menu(hwnd),
             _ => {}
         },
+        MSG_ALERT => alert(hwnd),
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => {
             if !with(|u| u.demo) && unsafe { IsWindowVisible(hwnd) }.as_bool() {
                 close(hwnd);
@@ -679,6 +799,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 VK_DOWN => with(|u| u.choose(u.chosen + 1)),
                 VK_UP => with(|u| u.choose(u.chosen.saturating_sub(1))),
                 VK_C if ctrl => copy(hwnd),
+                VK_TAB => switch(hwnd),
+                VK_NEXT => with(|u| u.choose(u.chosen + MAX_ROWS)),
+                VK_PRIOR => with(|u| u.choose(u.chosen.saturating_sub(MAX_ROWS))),
                 VK_RETURN => open_place(hwnd),
                 _ => {}
             }
@@ -703,6 +826,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Hit::Row(i)) => with(|u| u.choose(i)),
                 Some(Hit::Copy) => copy(hwnd),
                 Some(Hit::Open) => open_place(hwnd),
+                Some(Hit::Search) => search(hwnd),
+                Some(Hit::Switch) => switch(hwnd),
+                Some(Hit::TurnOn) if with(|u| u.past && !u.history_on()) => keep_history(true),
+                Some(Hit::TurnOn) => {}
                 None => {}
             }
             redraw();
@@ -712,7 +839,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 place(hwnd, false);
             }
         }
+        WM_ENDSESSION if wp.0 != 0 => with(|u| u.shared.finish()),
         WM_DESTROY => {
+            with(|u| u.shared.finish());
             tray(hwnd, NIM_DELETE, None);
             unsafe { PostQuitMessage(0) };
         }
@@ -725,17 +854,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 
 fn sample(shared: &Shared) {
     let now = Instant::now();
-    let ago = |s| now.checked_sub(Duration::from_secs(s)).unwrap_or(now);
-    let app = |name: &str, path: &str| Culprit::App { name: name.into(), path: Some(path.into()) };
-    let add = |s, kind, culprit, chain: &[&str], count| {
-        let e = Event { at: ago(s), until: ago(s), kind, pid: 0, culprit, chain: chain.iter().map(|c| c.to_string()).collect(), count };
+    let add = |secs, kind, culprit, chain: &[&str], count, trust| {
+        let at = now.checked_sub(Duration::from_secs(secs)).unwrap_or(now);
+        let chain = chain.iter().map(|c| c.to_string()).collect();
+        let e = Event { at, until: at, count, trust, ..Event::new(kind, 0, culprit, chain) };
         shared.log.lock().unwrap().push(e);
     };
-    let system = r"C:\Windows\System32\";
-    add(3, Kind::Console, app("Contoso Updater", &format!("{system}mmc.exe")), &["ContosoUpdate.exe", "cmd.exe"], 1);
-    add(14, Kind::Sound, app("Fabrikam Music", &format!("{system}SndVol.exe")), &["FabrikamMusic.exe"], 1);
-    add(26, Kind::Console, Culprit::Task { name: "Nightly Cleanup".into(), path: None }, &["powershell.exe"], 4);
-    add(41, Kind::Focus, app("Northwind Chat", &format!("{system}osk.exe")), &["NorthwindChat.exe"], 1);
+    let app = |name: &str, file: &str| Culprit::App { name: name.into(), path: Some(format!(r"C:\Windows\System32\{file}")) };
+    let signed = |who: &str| Some(Trust { signature: Signature::Signed(who.into()), place: None });
+    let odd = Some(Trust { signature: Signature::Unsigned, place: Some(Place::Temp) });
+    add(3, Kind::Console, app("updater.exe", "mmc.exe"), &["updater.exe", "cmd.exe"], 1, odd);
+    add(14, Kind::Microphone, app("Northwind Chat", "osk.exe"), &["NorthwindChat.exe"], 1, signed("Northwind Traders"));
+    add(26, Kind::Console, Culprit::Task { name: "Nightly Cleanup".into(), path: None }, &["powershell.exe"], 4, None);
+    add(41, Kind::Sound, app("Fabrikam Music", "SndVol.exe"), &["FabrikamMusic.exe"], 1, signed("Fabrikam, Inc."));
+    add(2400, Kind::Startup, app("Contoso Sync", "mstsc.exe"), &["ContosoSync.exe"], 1, signed("Contoso Ltd"));
+}
+
+/// `%LOCALAPPDATA%\whatwasthat`
+fn data_folder() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("whatwasthat"))
 }
 
 pub fn run(args: Vec<String>) {
@@ -749,7 +886,13 @@ pub fn run(args: Vec<String>) {
         None if unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3FF == 0x1F => Lang::Tr,
         None => Lang::En,
     };
-    let class = if demo { w!("whatwasthat_demo") } else { w!("whatwasthat") };
+    // A copy with its own folder runs next to the normal one, without shortcut and settings.
+    let apart = value("--data").map(PathBuf::from);
+    let class = match (&apart, demo) {
+        (Some(_), _) => w!("whatwasthat_apart"),
+        (None, true) => w!("whatwasthat_demo"),
+        _ => w!("whatwasthat"),
+    };
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _one = CreateMutexW(None, false, class);
@@ -801,7 +944,8 @@ pub fn run(args: Vec<String>) {
         };
         let round = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), 4);
-        let shared = if demo { watch::idle() } else { watch::start() };
+        let keep = apart.is_some() || read_number(SETTINGS, w!("History")) == Some(1);
+        let shared = if demo { watch::idle() } else { watch::start(apart.clone().or_else(data_folder), keep) };
         let theme = if has("--dark") {
             Some(true)
         } else if has("--light") {
@@ -826,12 +970,19 @@ pub fn run(args: Vec<String>) {
             icons: HashMap::new(),
             shortcut: NO_SHORTCUT,
             demo,
+            past: false,
         }));
         if demo {
             if !has("--empty") {
                 sample(&shared);
             }
             open(hwnd);
+            if has("--history") {
+                switch(hwnd);
+            }
+        } else if apart.is_some() {
+            tray(hwnd, NIM_ADD, None);
+            shared.send_alerts_to(hwnd, MSG_ALERT);
         } else {
             let wanted = read_number(SETTINGS, w!("Shortcut")).unwrap_or(0);
             let ok = set_shortcut(hwnd, wanted);
@@ -842,6 +993,7 @@ pub fn run(args: Vec<String>) {
                 say(hwnd, Key::Welcome, true);
                 write_number(w!("Welcomed"), 1);
             }
+            shared.send_alerts_to(hwnd, MSG_ALERT);
         }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
@@ -861,13 +1013,14 @@ mod tests {
         assert_eq!(hit(3, 0, 100, HEAD + ROW * 3 - 1), Some(Hit::Row(2)));
         assert_eq!(hit(9, 2, 100, HEAD), Some(Hit::Row(2)));
         assert_eq!(hit(3, 0, 100, HEAD - 1), None);
-        assert_eq!(hit(0, 0, 100, HEAD + 5), None);
+        assert_eq!(hit(0, 0, 200, HEAD + 5), None);
+        assert_eq!(hit(0, 0, 20, HEAD + 110), Some(Hit::TurnOn));
     }
 
     #[test]
     fn buttons_are_found_and_stay_inside_the_window() {
         for n in [1, 6, 20] {
-            for h in [Hit::Copy, Hit::Open] {
+            for h in [Hit::Copy, Hit::Open, Hit::Search, Hit::Switch] {
                 let r = button(n, h);
                 assert_eq!(hit(n, 0, r.left, r.top), Some(h));
                 assert!(r.right < WIDTH && r.bottom < height(n));

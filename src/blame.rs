@@ -16,23 +16,28 @@ fn is(p: &ProcessInfo, names: &[&str]) -> bool {
 }
 
 /// Tools that run someone else's commands. Naming them explains nothing.
+pub fn is_go_between_name(file: &str) -> bool {
+    [
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "conhost.exe",
+        "openconsole.exe",
+        "windowsterminal.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+        "bash.exe",
+        "sh.exe",
+    ]
+    .iter()
+    .any(|n| file.eq_ignore_ascii_case(n))
+}
+
 fn is_go_between(p: &ProcessInfo) -> bool {
-    is(
-        p,
-        &[
-            "cmd.exe",
-            "powershell.exe",
-            "pwsh.exe",
-            "conhost.exe",
-            "openconsole.exe",
-            "windowsterminal.exe",
-            "wscript.exe",
-            "cscript.exe",
-            "rundll32.exe",
-            "bash.exe",
-            "sh.exe",
-        ],
-    )
+    is_go_between_name(&p.name)
 }
 
 /// `chain[0]` did it; the rest are its ancestors, nearest first.

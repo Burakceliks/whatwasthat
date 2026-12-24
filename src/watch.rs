@@ -3,15 +3,19 @@
 use crate::blame::{Verdict, blame, without_task};
 use crate::event::{Culprit, Event, EventLog, Kind};
 use crate::focus::{FocusCause, FocusContext, InputWatch, classify};
+use crate::history::History;
+use crate::known::Known;
 use crate::process::{self, ProcessInfo, ProcessTable, StartHint};
-use crate::{sound, tasks};
+use crate::trust::Checker;
+use crate::{devices, internet, sound, startup, tasks};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
+use std::time::{Duration, Instant, SystemTime};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
@@ -36,10 +40,22 @@ pub struct Raw {
     pub system: bool,
 }
 
+enum News {
+    Raw(Raw),
+    /// The culprit is already known.
+    Ready(Event),
+}
+
 pub struct Shared {
     pub log: Mutex<EventLog>,
+    pub known: Mutex<Known>,
+    pub history: Mutex<History>,
+    pub checker: Mutex<Checker>,
+    /// Events that deserve a notification, and the window that shows it.
+    pub alerts: Mutex<VecDeque<Event>>,
+    alert_to: Mutex<Option<(isize, u32)>>,
     table: Mutex<ProcessTable>,
-    tx: Sender<Raw>,
+    tx: Sender<News>,
 }
 
 impl Shared {
@@ -52,27 +68,95 @@ impl Shared {
     }
 
     pub fn report(&self, raw: Raw) {
-        let _ = self.tx.send(raw);
+        let _ = self.tx.send(News::Raw(raw));
+    }
+
+    pub fn announce(&self, e: Event) {
+        let _ = self.tx.send(News::Ready(e));
+    }
+
+    /// `message` is posted to `window` whenever `alerts` gets a new event.
+    pub fn send_alerts_to(&self, window: HWND, message: u32) {
+        *self.alert_to.lock().unwrap() = Some((window.0 as isize, message));
+        // Something may have been found before the window was ready.
+        self.ring();
+    }
+
+    fn ring(&self) {
+        if let Some((window, message)) = *self.alert_to.lock().unwrap() {
+            let _ = unsafe { PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    /// Writes down what is still only in memory. Call before the program ends.
+    pub fn finish(&self) {
+        let rest = self.log.lock().unwrap().take_all();
+        let history = self.history.lock().unwrap();
+        rest.iter().for_each(|e| history.add(e));
+    }
+
+    fn new(tx: Sender<News>, folder: Option<PathBuf>, history: bool) -> Arc<Self> {
+        Arc::new(Self {
+            log: Default::default(),
+            known: Mutex::new(Known::load(folder.as_deref(), SystemTime::now())),
+            history: Mutex::new(History::new(folder.as_deref(), history)),
+            checker: Default::default(),
+            alerts: Default::default(),
+            alert_to: Default::default(),
+            table: Default::default(),
+            tx,
+        })
     }
 }
 
 /// Watches nothing. For showing sample data.
 pub fn idle() -> Arc<Shared> {
-    Arc::new(Shared { log: Default::default(), table: Default::default(), tx: channel().0 })
+    Shared::new(channel().0, None, false)
 }
 
-pub fn start() -> Arc<Shared> {
+/// Watches nothing and hands over what is announced.
+#[cfg(test)]
+pub fn for_test() -> (Arc<Shared>, impl Fn() -> Vec<Event>) {
     let (tx, rx) = channel();
-    let shared = Arc::new(Shared { log: Default::default(), table: Default::default(), tx });
+    let ready = move || rx.try_iter().filter_map(|n| if let News::Ready(e) = n { Some(e) } else { None }).collect();
+    (Shared::new(tx, None, false), ready)
+}
+
+/// `folder` holds the list of known programs and, if `history` is on, the record.
+pub fn start(folder: Option<PathBuf>, history: bool) -> Arc<Shared> {
+    let (tx, rx) = channel();
+    let shared = Shared::new(tx, folder, history);
     shared.table.lock().unwrap().refresh();
     let s = shared.clone();
-    std::thread::spawn(move || resolve(&s, rx));
+    let (checked, unchecked) = channel();
+    std::thread::spawn(move || resolve(&s, rx, checked));
+    let s = shared.clone();
+    std::thread::spawn(move || check(&s, unchecked));
+    let s = shared.clone();
+    std::thread::spawn(move || keep_history(&s));
     let s = shared.clone();
     std::thread::spawn(move || follow_processes(&s));
     sound::start(shared.clone());
+    startup::start(shared.clone());
+    devices::start(shared.clone());
+    internet::start(shared.clone());
     let s = shared.clone();
     std::thread::spawn(move || watch_windows(s));
     shared
+}
+
+fn keep_history(shared: &Shared) {
+    let mut trimmed: Option<Instant> = None;
+    loop {
+        if trimmed.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600)) {
+            trimmed = Some(Instant::now());
+            shared.history.lock().unwrap().trim(SystemTime::now());
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        let gone = shared.log.lock().unwrap().take_gone(Instant::now());
+        let history = shared.history.lock().unwrap();
+        gone.iter().for_each(|e| history.add(e));
+    }
 }
 
 fn follow_processes(shared: &Shared) {
@@ -93,14 +177,40 @@ fn follow_processes(shared: &Shared) {
 
 // ---- Who is responsible -------------------------------------------------------------------
 
-fn resolve(shared: &Shared, rx: Receiver<Raw>) {
+fn resolve(shared: &Shared, rx: Receiver<News>, checked: Sender<Event>) {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let mut names = HashMap::new();
-    for raw in rx {
-        let (culprit, from) = culprit(&raw, &mut names);
-        let chain = raw.chain[..raw.chain.len().min(from + 1)].iter().rev().map(|p| p.name.clone()).collect();
-        let e = Event { at: raw.at, until: raw.at, kind: raw.kind, pid: raw.pid, culprit, chain, count: 1 };
-        shared.log.lock().unwrap().push(e);
+    for news in rx {
+        let e = match news {
+            News::Ready(e) => e,
+            News::Raw(raw) => {
+                let (culprit, from) = culprit(&raw, &mut names);
+                let chain = raw.chain[..raw.chain.len().min(from + 1)].iter().rev().map(|p| p.name.clone()).collect();
+                let time = SystemTime::now() - raw.at.elapsed();
+                Event { at: raw.at, until: raw.at, time, ..Event::new(raw.kind, raw.pid, culprit, chain) }
+            }
+        };
+        shared.log.lock().unwrap().push(e.clone());
+        let _ = checked.send(e);
+    }
+}
+
+/// Adds the signature afterwards, because looking it up must not delay the list.
+fn check(shared: &Shared, rx: Receiver<Event>) {
+    for mut e in rx {
+        if let Some(path) = e.culprit.file() {
+            e.trust = shared.checker.lock().unwrap().check(path);
+            if let Some(trust) = &e.trust {
+                shared.log.lock().unwrap().set_trust(path, trust);
+            }
+        }
+        if e.kind.lasts() {
+            shared.history.lock().unwrap().add(&e);
+        }
+        if e.kind == Kind::Startup {
+            shared.alerts.lock().unwrap().push_back(e);
+            shared.ring();
+        }
     }
 }
 
@@ -122,7 +232,7 @@ fn culprit(raw: &Raw, names: &mut HashMap<String, String>) -> (Culprit, usize) {
             let p = &raw.chain[i];
             let name = p.path.as_ref().and_then(|path| {
                 if !names.contains_key(path) {
-                    names.insert(path.clone(), product_name(path)?);
+                    names.insert(path.clone(), display_name(path)?);
                 }
                 names.get(path).cloned()
             });
@@ -133,7 +243,7 @@ fn culprit(raw: &Raw, names: &mut HashMap<String, String>) -> (Culprit, usize) {
 }
 
 /// The name a program gives itself, such as "Google Chrome" for chrome.exe.
-fn product_name(path: &str) -> Option<String> {
+pub fn display_name(path: &str) -> Option<String> {
     let file = HSTRING::from(path);
     unsafe {
         let size = GetFileVersionInfoSizeW(&file, None);

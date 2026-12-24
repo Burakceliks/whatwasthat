@@ -14,7 +14,10 @@ pub const TOLERANCE: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone)]
 pub struct TaskRun {
     pub name: String,
+    /// Folder and name, such as `\\Microsoft\\Office\\Updates`.
+    pub place: String,
     pub exe: String,
+    pub command: String,
     pub last_run: SystemTime,
 }
 
@@ -60,17 +63,23 @@ fn walk(folder: &ITaskFolder, out: &mut Vec<TaskRun>) -> windows::core::Result<(
         let tasks = folder.GetTasks(1)?; // include hidden
         for i in 1..=tasks.Count()? {
             let Ok(task) = tasks.get_Item(&VARIANT::from(i)) else { continue };
-            let Some(last_run) = task.LastRunTime().ok().and_then(from_local_date) else { continue };
+            let last_run = task.LastRunTime().ok().and_then(from_local_date).unwrap_or(SystemTime::UNIX_EPOCH);
             let Ok(actions) = task.Definition().and_then(|d| d.Actions()) else { continue };
             let mut n = 0;
             let _ = actions.Count(&mut n);
             for k in 1..=n {
                 let Ok(exec) = actions.get_Item(k).and_then(|a| a.cast::<IExecAction>()) else { continue };
-                let mut path = BSTR::new();
+                let (mut path, mut args) = (BSTR::new(), BSTR::new());
                 if exec.Path(&mut path).is_ok() {
+                    let _ = exec.Arguments(&mut args);
+                    let text = |b: &BSTR| String::from_utf16_lossy(b);
+                    let path = text(&path);
+                    let quoted = path.trim_matches('"');
                     out.push(TaskRun {
-                        name: String::from_utf16_lossy(&task.Name()?),
-                        exe: file_name(&String::from_utf16_lossy(&path)),
+                        name: text(&task.Name()?),
+                        place: text(&task.Path()?),
+                        exe: file_name(&path),
+                        command: format!("\"{quoted}\" {}", text(&args)),
                         last_run,
                     });
                 }
@@ -111,7 +120,7 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(s)
     }
     fn run(name: &str, exe: &str, s: u64) -> TaskRun {
-        TaskRun { name: name.into(), exe: exe.into(), last_run: at(s) }
+        TaskRun { name: name.into(), place: name.into(), exe: exe.into(), command: exe.into(), last_run: at(s) }
     }
 
     #[test]

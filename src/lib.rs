@@ -1,9 +1,16 @@
 pub mod blame;
+pub mod devices;
 pub mod event;
 pub mod focus;
+pub mod history;
+pub mod internet;
+pub mod known;
 pub mod process;
+pub mod registry;
 pub mod sound;
+pub mod startup;
 pub mod tasks;
 pub mod text;
+pub mod trust;
 pub mod ui;
 pub mod watch;
