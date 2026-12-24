@@ -18,13 +18,13 @@ Press `Ctrl+Alt+W` and see which program did it, who signed it and where it runs
 | **Windows that jump to the front** | Only if you did not click, press Enter or switch yourself |
 | **Microphone and camera** | Names the program that turned them on |
 | **New startup programs** | Tells you when something was added to Windows startup, the Startup folder or the scheduled tasks |
-| **First time on the internet** | Names programs that have never been online before. On the first day it learns, and shows only odd ones |
+| **First time on the internet** | Names programs that have never been online before, and what started them. On the first day it learns, and shows only odd ones |
 
 The first four stay in the list for a minute, the others for a day. If it is not sure who did something, it says *Not found*. It never guesses.
 
 ## Should I worry?
 
-Each program comes with two facts: **who signed it**, and whether it runs from a **temporary or download folder**. Odd ones are marked with ⚠.
+Each program comes with two facts: **who signed it**, and whether it runs from a **temporary or download folder**. Odd ones are marked with ⚠. Choose a row and a sentence below the list explains what it means, and what well-known programs such as `curl.exe` are for.
 
 **This is not an antivirus and it does not judge.** Many good programs are not signed, and some bad ones are. If something looks strange, press **Search VirusTotal**: your browser opens the page about this exact file, with the opinion of dozens of antivirus programs.
 

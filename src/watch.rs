@@ -1,6 +1,6 @@
 //! Collects what happens on the desktop and turns it into events with a culprit.
 
-use crate::blame::{Verdict, blame, without_task};
+use crate::blame::{Verdict, blame, files, is_linux_starting, without_task};
 use crate::event::{Culprit, Event, EventLog, Kind};
 use crate::focus::{FocusCause, FocusContext, InputWatch, classify};
 use crate::history::History;
@@ -185,7 +185,8 @@ fn resolve(shared: &Shared, rx: Receiver<News>, checked: Sender<Event>) {
             News::Ready(e) => e,
             News::Raw(raw) => {
                 let (culprit, from) = culprit(&raw, &mut names);
-                let chain = raw.chain[..raw.chain.len().min(from + 1)].iter().rev().map(|p| p.name.clone()).collect();
+                let console = raw.kind == Kind::Console || !matches!(culprit, Culprit::App { .. });
+                let chain = files(&raw.chain, from, console);
                 let time = SystemTime::now() - raw.at.elapsed();
                 Event { at: raw.at, until: raw.at, time, ..Event::new(raw.kind, raw.pid, culprit, chain) }
             }
@@ -366,7 +367,7 @@ impl State {
             started_by_input: chain.iter().take(3).any(|p| self.input.preceded(now, p.age())),
         });
         let console = self.console(hwnd, &class);
-        if cause != FocusCause::Spontaneous {
+        if cause != FocusCause::Spontaneous || is_linux_starting(&chain) {
             return;
         }
         match console {

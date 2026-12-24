@@ -1,6 +1,7 @@
 //! Tray icon, shortcut and the list window.
 
 use crate::event::{Culprit, Event, Kind};
+use crate::explain::explain;
 use crate::text::{self, Key, Lang, clock, summary, t, what, when, who};
 use crate::trust::{Place, Signature, Trust, fingerprint};
 use crate::watch::{self, Shared};
@@ -58,7 +59,9 @@ const HEAD: i32 = 64;
 const ROW: i32 = 92;
 const FOOT: i32 = 54;
 const EMPTY: i32 = 150;
-const MAX_ROWS: usize = 5;
+const MAX_ROWS: usize = 4;
+/// Explains the chosen row in plain words.
+const NOTE: i32 = 76;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
@@ -72,7 +75,7 @@ enum Hit {
 }
 
 fn height(rows: usize) -> i32 {
-    if rows == 0 { HEAD + EMPTY } else { HEAD + ROW * rows.min(MAX_ROWS) as i32 + FOOT }
+    if rows == 0 { HEAD + EMPTY } else { HEAD + ROW * rows.min(MAX_ROWS) as i32 + NOTE + FOOT }
 }
 
 fn button(rows: usize, which: Hit) -> RECT {
@@ -402,6 +405,15 @@ fn draw(u: &mut Ui, dc: HDC) {
             g.text(&format!("{sign}{line}"), rect(66, y + 67, WIDTH - 20, y + 84), SMALL, ink, DT_LEFT);
         }
     }
+    let e = &u.items[u.chosen];
+    let program = e.culprit.file().and_then(|p| explain(u.lang, p, e.trust.as_ref()));
+    // Advice only where it can be followed: the history knows no files to look up.
+    let odd = program.is_none() && e.culprit.file().is_some() && e.trust.as_ref().is_some_and(Trust::is_odd);
+    let advice = odd.then(|| t(u.lang, Key::AboutOdd));
+    let note = [program, Some(text::about(u.lang, e.kind)), advice].into_iter().flatten().collect::<Vec<_>>().join("\n");
+    let y = bottom - FOOT - NOTE;
+    g.fill(rect(16, y + 5, WIDTH - 16, y + 6), c.line);
+    g.text(&note, rect(16, y + 13, WIDTH - 16, y + NOTE + 4), SMALL, c.soft, DT_LEFT | DT_WORDBREAK);
     let shade = |h| if u.hover == Some(h) { c.hover } else { c.button };
     let r = button(n, Hit::Copy);
     let copied = u.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
@@ -866,8 +878,8 @@ fn sample(shared: &Shared) {
     add(3, Kind::Console, app("updater.exe", "mmc.exe"), &["updater.exe", "cmd.exe"], 1, odd);
     add(14, Kind::Microphone, app("Northwind Chat", "osk.exe"), &["NorthwindChat.exe"], 1, signed("Northwind Traders"));
     add(26, Kind::Console, Culprit::Task { name: "Nightly Cleanup".into(), path: None }, &["powershell.exe"], 4, None);
-    add(41, Kind::Sound, app("Fabrikam Music", "SndVol.exe"), &["FabrikamMusic.exe"], 1, signed("Fabrikam, Inc."));
     add(2400, Kind::Startup, app("Contoso Sync", "mstsc.exe"), &["ContosoSync.exe"], 1, signed("Contoso Ltd"));
+    add(4000, Kind::Internet, app("The curl executable", "curl.exe"), &["ContosoSync.exe", "curl.exe"], 1, signed("Microsoft Windows"));
 }
 
 /// `%LOCALAPPDATA%\whatwasthat`
@@ -977,6 +989,9 @@ pub fn run(args: Vec<String>) {
                 sample(&shared);
             }
             open(hwnd);
+            if let Some(i) = value("--row").and_then(|v| v.parse().ok()) {
+                with(|u| u.choose(i));
+            }
             if has("--history") {
                 switch(hwnd);
             }
@@ -1012,6 +1027,7 @@ mod tests {
         assert_eq!(hit(3, 0, 100, HEAD), Some(Hit::Row(0)));
         assert_eq!(hit(3, 0, 100, HEAD + ROW * 3 - 1), Some(Hit::Row(2)));
         assert_eq!(hit(9, 2, 100, HEAD), Some(Hit::Row(2)));
+        assert_eq!(hit(3, 0, 100, HEAD + ROW * 3 + 5), None, "the explanation is not a row");
         assert_eq!(hit(3, 0, 100, HEAD - 1), None);
         assert_eq!(hit(0, 0, 200, HEAD + 5), None);
         assert_eq!(hit(0, 0, 20, HEAD + 110), Some(Hit::TurnOn));

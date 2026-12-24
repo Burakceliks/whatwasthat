@@ -61,6 +61,45 @@ pub fn blame(chain: &[ProcessInfo], console: bool) -> Verdict {
     }
 }
 
+/// The app that started `chain[from]`, for "Claude ran curl". `None` if that was Windows, the user or
+/// another part of the same program.
+pub fn launcher(chain: &[ProcessInfo], from: usize) -> Option<usize> {
+    let own = &chain.get(from)?.name;
+    let i = (from + 1..chain.len()).find(|&i| !is_go_between(&chain[i]) && !chain[i].name.eq_ignore_ascii_case(own))?;
+    let system = [
+        "explorer.exe",
+        "svchost.exe",
+        "services.exe",
+        "userinit.exe",
+        "winlogon.exe",
+        "wininit.exe",
+        "sihost.exe",
+        "taskeng.exe",
+        "taskhostw.exe",
+        "smss.exe",
+        "csrss.exe",
+        "system",
+    ];
+    (!is(&chain[i], &system)).then_some(i)
+}
+
+/// The files to show, the responsible one first: from `chain[from]` down to the process itself,
+/// and before that the app that started it. Shells in between and repetitions say nothing.
+pub fn files(chain: &[ProcessInfo], from: usize, console: bool) -> Vec<String> {
+    let above = if console { None } else { launcher(chain, from) };
+    let down = (0..chain.len().min(from + 1)).rev();
+    let mut out: Vec<String> = above.into_iter().chain(down).map(|i| chain[i].name.clone()).collect();
+    out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    out
+}
+
+/// Linux on Windows starts Remote Desktop to show its windows, which takes the front for a moment
+/// although nothing appears. Windows of Linux apps that open later still count.
+pub fn is_linux_starting(chain: &[ProcessInfo]) -> bool {
+    let [app, parent, ..] = chain else { return false };
+    is(app, &["msrdc.exe"]) && is(parent, &["wslhost.exe", "wslservice.exe", "wsl.exe"]) && app.age().as_secs() < 15
+}
+
 /// When no scheduled task fits: the program itself, unless it is only a go-between.
 pub fn without_task(chain: &[ProcessInfo], i: usize) -> Verdict {
     if is_go_between(&chain[i]) { Verdict::Unknown } else { Verdict::App(i) }
@@ -125,6 +164,40 @@ mod tests {
     fn script_making_a_sound_blames_whoever_ran_it() {
         assert_eq!(other(&["powershell.exe", "reminder.exe"]), Verdict::App(1));
         assert_eq!(other(&["powershell.exe", "svchost.exe"]), Verdict::Task(0));
+    }
+
+    #[test]
+    fn names_the_app_that_ran_a_tool() {
+        let l = |names: &[&str]| launcher(&chain(names), 0);
+        assert_eq!(l(&["curl.exe", "bash.exe", "claude.exe", "explorer.exe"]), Some(2));
+        assert_eq!(l(&["steam.exe", "explorer.exe"]), None);
+        assert_eq!(l(&["chrome.exe", "chrome.exe", "explorer.exe"]), None);
+        assert_eq!(l(&["update.exe", "svchost.exe"]), None);
+        assert_eq!(l(&["curl.exe", "cmd.exe"]), None);
+        assert_eq!(l(&[]), None);
+    }
+
+    #[test]
+    fn shows_only_files_that_matter() {
+        let bash = chain(&["curl.exe", "bash.exe", "bash.exe", "claude.exe"]);
+        assert_eq!(files(&bash, 0, false), ["claude.exe", "curl.exe"]);
+        assert_eq!(files(&chain(&["cmd.exe", "cmd.exe", "a.exe", "b.exe"]), 2, true), ["a.exe", "cmd.exe"]);
+        assert_eq!(files(&chain(&["cmd.exe"]), 2, true), ["cmd.exe"]);
+        assert!(files(&[], 0, false).is_empty());
+    }
+
+    #[test]
+    fn linux_starting_is_not_somebody_jumping_to_the_front() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 / 100;
+        let fresh = |names: &[&str], secs: u64| {
+            let mut c = chain(names);
+            c.iter_mut().for_each(|p| p.started = now + crate::process::EPOCH_GAP - secs * 10_000_000);
+            is_linux_starting(&c)
+        };
+        assert!(fresh(&["msrdc.exe", "wslhost.exe"], 2));
+        assert!(!fresh(&["msrdc.exe", "wslhost.exe"], 60), "a Linux app opened a window by itself");
+        assert!(!fresh(&["msrdc.exe", "explorer.exe"], 2), "a real remote desktop");
+        assert!(!fresh(&["msrdc.exe"], 2));
     }
 
     #[test]

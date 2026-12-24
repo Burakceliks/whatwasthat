@@ -1,5 +1,6 @@
 //! Notices programs that reach the internet for the first time. Looks only at who, never at where to.
 
+use crate::blame::files;
 use crate::event::{Culprit, Event, Kind};
 use crate::trust::{Signature, Trust};
 use crate::watch::Shared;
@@ -121,7 +122,7 @@ pub fn start(shared: Arc<Shared>) {
                 drop(known);
                 if news {
                     let name = crate::watch::display_name(&path).unwrap_or_else(|| p.name.clone());
-                    shared.announce(Event::new(Kind::Internet, pid, Culprit::App { name, path: Some(path) }, vec![p.name.clone()]));
+                    shared.announce(Event::new(Kind::Internet, pid, Culprit::App { name, path: Some(path) }, files(&chain, 0, false)));
                 }
             }
             std::thread::sleep(POLL);

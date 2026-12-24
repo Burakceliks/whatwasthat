@@ -36,6 +36,13 @@ texts! {
     Camera: "Turned on the camera", "Kamerayı açtı";
     Startup: "Was added to Windows startup", "Windows başlangıcına eklendi";
     Internet: "First time on the internet", "İlk kez internete bağlandı";
+    AboutConsole: "Programs often do small jobs in such a window. Usually harmless if you know the program.", "Programlar küçük işlerini çoğu zaman böyle bir pencerede yapar. Programı tanıyorsan genelde zararsızdır.";
+    AboutSound: "This program started playing sound.", "Bu program ses çalmaya başladı.";
+    AboutFocus: "Its window came to the front although you did not click, press Enter or switch.", "Sen tıklamadan, Enter'a basmadan veya geçiş yapmadan penceresi öne geldi.";
+    AboutDevice: "Normal during a call or recording. If you did not start one, take a closer look.", "Görüşme veya kayıt sırasında normaldir. Sen başlatmadıysan daha yakından bak.";
+    AboutStartup: "It will now run every time you sign in. Normal after installing something. You can switch it off in Task Manager.", "Artık her oturum açtığında çalışacak. Yeni bir şey kurduysan normaldir. Görev Yöneticisi'nden kapatabilirsin.";
+    AboutInternet: "It has not been online before while this was watching. Most programs do this for updates.", "Bu araç izlerken daha önce internete bağlanmamıştı. Çoğu program bunu güncelleme için yapar.";
+    AboutOdd: "If you do not know this program, press Search VirusTotal.", "Bu programı tanımıyorsan VirusTotal'da ara düğmesine bas.";
     Signed: "Signed by", "İmzalı:";
     Unsigned: "Not signed", "İmzasız";
     Unconfirmed: "Signature could not be checked", "İmzası doğrulanamadı";
@@ -86,6 +93,21 @@ pub fn what(lang: Lang, kind: Kind) -> &'static str {
             Kind::Camera => Key::Camera,
             Kind::Startup => Key::Startup,
             Kind::Internet => Key::Internet,
+        },
+    )
+}
+
+/// What the event means, in a sentence.
+pub fn about(lang: Lang, kind: Kind) -> &'static str {
+    t(
+        lang,
+        match kind {
+            Kind::Console => Key::AboutConsole,
+            Kind::Sound => Key::AboutSound,
+            Kind::Focus => Key::AboutFocus,
+            Kind::Microphone | Kind::Camera => Key::AboutDevice,
+            Kind::Startup => Key::AboutStartup,
+            Kind::Internet => Key::AboutInternet,
         },
     )
 }
